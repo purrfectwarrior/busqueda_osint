@@ -1,44 +1,45 @@
 #!/usr/bin/env python3
 """
 ╔══════════════════════════════════════════════════════════════════════════════╗
-║          OSINT CON ESTEROIDES — Pipeline Automatizado con IA                ║
-║          Objetivo: dominio_empresa                                    ║
+║          OSINT CON ESTEROIDES — Pipeline Automatizado con IA (Gemini)       ║
 ║          Técnicas: Pasivas + Semi-activas (sin tráfico directo al objetivo) ║
 ╚══════════════════════════════════════════════════════════════════════════════╝
 
 INSTALACIÓN:
-    pip install requests beautifulsoup4 dnspython colorama tqdm python-dotenv
+    pip install requests colorama python-dotenv
 
 USO:
-    1. Copia el archivo .env.example → .env
-    2. Rellena tus API keys en .env
-    3. python busqueda_osint.py
+    1. Crea un archivo .env junto a este script con:
+           target_domain=tudominio.com
+           GEMINI_API_KEY=tu_key_de_aistudio       # https://aistudio.google.com/api-keys
+           GEMINI_MODEL=gemini-2.5-flash           # opcional
+           HUNTER_KEY=...                          # opcional
+           VIRUSTOTAL_KEY=...                      # opcional
+           GITHUB_TOKEN=...                        # opcional
+    2. python busqueda_osint.py
 
-    El .env debe estar en el mismo directorio que este script.
-    NUNCA subas el .env a git — está en .gitignore por defecto.
+    NUNCA subas el .env a git.
 
 MÓDULOS:
-    1. DNS Recon              — registros A, MX, TXT, NS
+    1. DNS Recon              — registros A, MX, TXT, NS (Google DoH)
+    1b. Subdomain Recon       — crt.sh + AlienVault OTX (pasivo) + resolución DoH
     2. Email Harvesting       — Hunter.io API
     3. Wayback Machine        — endpoints y rutas históricas
-    4. S3/GCS Bucket Check    — almacenamiento cloud expuesto
+    4. S3/GCS/Azure Check     — almacenamiento cloud expuesto
     5. GitHub Dorks           — credenciales y secretos en código
-    6. VirusTotal Graph       — relaciones de dominio/IP
-    7. HuggingFace NER        — extracción de entidades con IA
-    8. HuggingFace Classify   — clasificación zero-shot de riesgos
-    9. AI Correlation         — síntesis inteligente de hallazgos
-    10. Report Generation      — reporte Markdown ejecutivo
+    6. VirusTotal             — reputación de dominio
+    7. Gemini NER             — extracción de entidades con IA
+    8. Gemini Classify        — clasificación de riesgos (1 sola llamada)
+    9. Gemini Correlation     — síntesis inteligente de hallazgos
+    10. Report Generation     — reporte Markdown + JSON
 """
 
 import os
 import re
 import json
 import time
-import socket
-import hashlib
 import logging
 import datetime
-import ipaddress
 from pathlib import Path
 from typing import Optional
 from collections import defaultdict
@@ -55,7 +56,6 @@ try:
         print(f"[dotenv] .env cargado desde {_env_path}")
     else:
         print(f"[dotenv] Advertencia: .env no encontrado en {_env_path}")
-        print("         Copia .env.example a .env y rellena tus keys.")
 except ImportError:
     print("[dotenv] python-dotenv no instalado — ejecuta: pip install python-dotenv")
     print("         Continuando sin .env; las keys deben estar en el entorno.")
@@ -74,19 +74,7 @@ logging.basicConfig(
 log = logging.getLogger("OSINT")
 
 # ─── Configuración — todo se deriva de target_domain en .env ─────────────────
-#
-# La ÚNICA variable obligatoria es target_domain en .env:
-#
-#   target_domain=bridgefundinggroupinc.com
-#
-# A partir de ella el script genera automáticamente:
-#   • target_org        → parte antes del primer punto, sin TLD
-#   • target_apex       → dominio raíz (sin subdominios)
-#   • target_variants   → variantes comunes del dominio
-#   • bucket_variants   → nombres de bucket cloud derivados del org
-#   • org_slug          → slug para búsquedas (sin puntos ni guiones)
 
-# TLDs de dos niveles conocidos (Bolivia y otros países comunes)
 TWO_LEVEL_TLDS = {
     # Bolivia
     "com.bo", "edu.bo", "org.bo", "net.bo", "gob.bo", "mil.bo",
@@ -104,28 +92,25 @@ TWO_LEVEL_TLDS = {
     "com.mx", "edu.mx", "org.mx", "net.mx", "gob.mx",
 }
 
+
 def _derive_targets(domain: str) -> dict:
     """Genera todos los targets derivados a partir del dominio base.
     Soporta TLDs de dos niveles: .com.bo, .edu.bo, .co.uk, etc.
     """
-    domain = domain.strip().lower().lstrip("www.")
+    domain = domain.strip().lower().removeprefix("www.")
     parts = domain.split(".")
 
-    # Detectar si los últimos 2 segmentos forman un TLD compuesto
-    # Ej: "edu.bo", "com.bo", "co.uk"
     two_level = ".".join(parts[-2:]) if len(parts) >= 2 else ""
     if two_level in TWO_LEVEL_TLDS and len(parts) >= 3:
-        # unifranz.edu.bo → tld="edu.bo", name="unifranz", apex="unifranz.edu.bo"
-        tld  = two_level
+        tld = two_level
         name = parts[-3]
         apex = ".".join(parts[-3:])
     else:
-        # bcp.com → tld="com", name="bcp", apex="bcp.com"
-        tld  = parts[-1]
+        tld = parts[-1]
         name = parts[-2] if len(parts) >= 2 else parts[0]
         apex = ".".join(parts[-2:]) if len(parts) >= 2 else domain
 
-    slug        = name.replace("-", "").replace("_", "")
+    slug = name.replace("-", "").replace("_", "")
     name_nodash = name.replace("-", "")
 
     variants = list(dict.fromkeys([
@@ -137,28 +122,27 @@ def _derive_targets(domain: str) -> dict:
 
     bucket_base = [
         slug, name, name_nodash,
-        f"{slug}-inc",      f"{name}-inc",
-        f"{slug}-docs",     f"{slug}-assets",
-        f"{slug}-data",     f"{slug}-backup",
-        f"{slug}-prod",     f"{slug}-dev",
-        f"{slug}-staging",  f"{name}-assets",
+        f"{slug}-inc", f"{name}-inc",
+        f"{slug}-docs", f"{slug}-assets",
+        f"{slug}-data", f"{slug}-backup",
+        f"{slug}-prod", f"{slug}-dev",
+        f"{slug}-staging", f"{name}-assets",
         f"{name}-data",
     ]
 
     return {
-        "target_domain":   apex,
-        "target_org":      name,
-        "target_slug":     slug,
-        "target_tld":      tld,
+        "target_domain": apex,
+        "target_org": name,
+        "target_slug": slug,
+        "target_tld": tld,
         "target_variants": variants,
         "bucket_variants": list(dict.fromkeys(bucket_base)),
     }
 
 
-# Lee el dominio base desde .env (variable: target_domain)
 _raw_domain = os.getenv("target_domain", "").strip()
 if not _raw_domain:
-    print(f"\n[ERROR] La variable 'target_domain' no está definida en .env")
+    print("\n[ERROR] La variable 'target_domain' no está definida en .env")
     print("        Agrega esta línea en tu archivo .env y vuelve a ejecutar:")
     print("            target_domain=tudominio.com\n")
     raise SystemExit(1)
@@ -166,18 +150,21 @@ if not _raw_domain:
 _targets = _derive_targets(_raw_domain)
 
 CONFIG = {
-    **_targets,   # inyecta target_domain, target_org, target_slug, variants, buckets
+    **_targets,
 
     # ── API Keys — todas leídas desde .env ──────────────────────────────
-    # Configura en .env.example → .env  (nunca hardcodear en el código)
-    "hf_token":       os.getenv("HF_TOKEN", ""),        # huggingface.co/settings/tokens
-    "hunter_key":     os.getenv("HUNTER_KEY", ""),      # hunter.io/api-keys
-    "virustotal_key": os.getenv("VIRUSTOTAL_KEY", ""),  # virustotal.com/gui/my-apikey
-    "github_token":   os.getenv("GITHUB_TOKEN", ""),    # github.com/settings/tokens
+    "gemini_key":     os.getenv("GEMINI_API_KEY", ""),   # aistudio.google.com/api-keys
+    "gemini_model":   os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+    "hunter_key":     os.getenv("HUNTER_KEY", ""),
+    "virustotal_key": os.getenv("VIRUSTOTAL_KEY", ""),
+    "github_token":   os.getenv("GITHUB_TOKEN", ""),
 
     # ── Timeouts y throttling ───────────────────────────────────────────
     "request_timeout": 15,
-    "delay_between_requests": 1.2,   # segundos — ser respetuoso con las APIs
+    "delay_between_requests": 1.2,
+
+    # Máximo de subdominios a resolver por DoH (cada uno = 1 consulta + delay)
+    "subdomain_max_resolve": int(os.getenv("SUBDOMAIN_MAX_RESOLVE", "100")),
 }
 
 REPORT = {
@@ -186,6 +173,7 @@ REPORT = {
         "domain": CONFIG["target_domain"],
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         "analyst": "OSINT-Pipeline-AI",
+        "ai_model": CONFIG["gemini_model"],
     },
     "subdomains": [],
     "dns_records": {},
@@ -238,35 +226,102 @@ def get(url: str, params: dict = None, headers: dict = None,
     """GET con manejo de errores y rate limiting."""
     try:
         time.sleep(CONFIG["delay_between_requests"])
-        r = SESSION.get(
+        return SESSION.get(
             url,
             params=params,
             headers=headers,
             timeout=timeout or CONFIG["request_timeout"],
         )
-        return r
     except requests.RequestException as e:
         err(f"Request failed [{url[:60]}]: {e}")
         return None
 
 
-def hf_inference(model: str, payload: dict) -> Optional[dict]:
-    """Llama a la Inference API de HuggingFace."""
-    if not CONFIG["hf_token"]:
-        warn("HF_TOKEN no configurado — omitiendo inferencia IA")
+# ─── Cliente Gemini ──────────────────────────────────────────────────────────
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+
+def gemini_generate(prompt: str, system: str = None, json_mode: bool = False,
+                    temperature: float = 0.2, max_tokens: int = 4096,
+                    retries: int = 3) -> Optional[str]:
+    """Llama a la API de Gemini (Google AI Studio). Devuelve texto o None.
+
+    - json_mode=True fuerza salida application/json.
+    - Reintenta con backoff ante 429 (cuota/RPM del free tier) y 5xx.
+    """
+    if not CONFIG["gemini_key"]:
+        warn("GEMINI_API_KEY no configurado — omitiendo inferencia IA")
         return None
-    url = f"https://api-inference.huggingface.co/models/{model}"
-    headers = {"Authorization": f"Bearer {CONFIG['hf_token']}"}
+
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": temperature,
+            "maxOutputTokens": max_tokens,
+        },
+    }
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    if json_mode:
+        body["generationConfig"]["responseMimeType"] = "application/json"
+
+    url = GEMINI_URL.format(model=CONFIG["gemini_model"])
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": CONFIG["gemini_key"],   # header: la key no queda en la URL ni en logs
+    }
+
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.post(url, headers=headers, json=body, timeout=90)
+        except requests.RequestException as e:
+            err(f"Gemini error de red: {e}")
+            time.sleep(5 * attempt)
+            continue
+
+        if r.status_code == 200:
+            try:
+                data = r.json()
+                cands = data.get("candidates", [])
+                if not cands:
+                    reason = data.get("promptFeedback", {}).get("blockReason", "sin candidatos")
+                    warn(f"Gemini no devolvió contenido ({reason})")
+                    return None
+                parts = cands[0].get("content", {}).get("parts", [])
+                text = "".join(p.get("text", "") for p in parts).strip()
+                return text or None
+            except Exception as e:
+                err(f"Gemini: respuesta no parseable: {e}")
+                return None
+
+        if r.status_code in (429, 500, 503):
+            wait = 15 * attempt
+            warn(f"Gemini HTTP {r.status_code} — reintento {attempt}/{retries} en {wait}s")
+            time.sleep(wait)
+            continue
+
+        # 400/401/403/404: error de configuración, no tiene sentido reintentar
+        try:
+            msg = r.json().get("error", {}).get("message", r.text[:200])
+        except Exception:
+            msg = r.text[:200]
+        err(f"Gemini HTTP {r.status_code}: {msg}")
+        return None
+
+    return None
+
+
+def gemini_json(prompt: str, system: str = None, **kw):
+    """Como gemini_generate pero parsea JSON. Devuelve objeto Python o None."""
+    text = gemini_generate(prompt, system=system, json_mode=True, **kw)
+    if not text:
+        return None
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     try:
-        time.sleep(0.5)
-        r = requests.post(url, headers=headers, json=payload, timeout=30)
-        if r.status_code == 503:
-            info("Modelo cargando, esperando 20s...")
-            time.sleep(20)
-            r = requests.post(url, headers=headers, json=payload, timeout=60)
-        return r.json()
-    except Exception as e:
-        err(f"HuggingFace error [{model}]: {e}")
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        err(f"Gemini devolvió JSON inválido: {e}")
         return None
 
 
@@ -281,6 +336,7 @@ def add_finding(title: str, description: str, risk: str, source: str,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
     })
 
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  MÓDULO  — Reconocimiento DNS
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -293,7 +349,6 @@ def dns_recon():
 
     for rtype in record_types:
         info(f"Consultando registros {rtype} para {domain}")
-        # Usar Google DNS-over-HTTPS (no requiere librería dns)
         r = get(
             "https://dns.google/resolve",
             params={"name": domain, "type": rtype},
@@ -310,20 +365,19 @@ def dns_recon():
         except Exception:
             pass
 
-    # Análisis de registros TXT para tecnologías
     txt_records = results.get("TXT", [])
     tech_indicators = {
-        "v=spf1":         "SPF configurado",
+        "v=spf1":                   "SPF configurado",
         "google-site-verification": "Google Workspace / Google Analytics",
-        "MS=":            "Microsoft 365 / Office 365",
-        "docusign":       "DocuSign (firma digital)",
-        "atlassian":      "Atlassian (Jira/Confluence)",
-        "stripe":         "Stripe (pagos)",
-        "hubspot":        "HubSpot CRM",
-        "salesforce":     "Salesforce CRM",
-        "zendesk":        "Zendesk Support",
-        "intercom":       "Intercom",
-        "_dmarc":         "DMARC configurado",
+        "MS=":                      "Microsoft 365 / Office 365",
+        "docusign":                 "DocuSign (firma digital)",
+        "atlassian":                "Atlassian (Jira/Confluence)",
+        "stripe":                   "Stripe (pagos)",
+        "hubspot":                  "HubSpot CRM",
+        "salesforce":               "Salesforce CRM",
+        "zendesk":                  "Zendesk Support",
+        "intercom":                 "Intercom",
+        "_dmarc":                   "DMARC configurado",
     }
 
     detected_tech = []
@@ -342,7 +396,6 @@ def dns_recon():
             "\n".join(txt_records[:10])
         )
 
-    # Verificar si DMARC está configurado (si no, riesgo de spoofing)
     r_dmarc = get(
         "https://dns.google/resolve",
         params={"name": f"_dmarc.{domain}", "type": "TXT"}
@@ -368,6 +421,184 @@ def dns_recon():
     return results
 
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  MÓDULO  — Enumeración pasiva de subdominios (crt.sh + OTX + DoH)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Proveedores con riesgo conocido de subdomain takeover cuando el CNAME queda huérfano
+TAKEOVER_PROVIDERS = (
+    "github.io", "herokuapp.com", "herokudns.com", "s3.amazonaws.com",
+    "s3-website", "azurewebsites.net", "cloudapp.azure.com", "trafficmanager.net",
+    "blob.core.windows.net", "azureedge.net", "cloudfront.net", "fastly.net",
+    "pantheonsite.io", "wordpress.com", "zendesk.com", "readme.io", "ghost.io",
+    "surge.sh", "bitbucket.io", "netlify.app", "unbouncepages.com",
+    "helpscoutdocs.com", "statuspage.io", "myshopify.com",
+)
+
+NONPROD_RE = re.compile(
+    r"(^|[.-])(dev|test|tst|stg|stage|staging|qa|uat|sandbox|demo|beta|preprod|"
+    r"internal|intra|vpn|admin|jenkins|gitlab|jira|grafana|kibana)([.-]|\d|$)",
+    re.IGNORECASE,
+)
+
+
+def _collect_crtsh(domain: str) -> set:
+    """Certificate Transparency vía crt.sh (a veces lento o con 502/503: reintenta)."""
+    names = set()
+    for attempt in range(1, 4):
+        info(f"crt.sh (intento {attempt}/3)...")
+        r = get("https://crt.sh/", params={"q": f"%.{domain}", "output": "json"}, timeout=60)
+        if r is not None and r.status_code == 200:
+            try:
+                for entry in r.json():
+                    for n in str(entry.get("name_value", "")).splitlines():
+                        n = n.strip().lower().lstrip("*.")
+                        if n == domain or n.endswith("." + domain):
+                            names.add(n)
+                ok(f"crt.sh: {len(names)} nombres únicos")
+                return names
+            except Exception as e:
+                err(f"crt.sh JSON inválido: {e}")
+        elif r is not None:
+            warn(f"crt.sh HTTP {r.status_code}")
+        time.sleep(5 * attempt)
+    warn("crt.sh no respondió — continuando con otras fuentes")
+    return names
+
+
+def _collect_otx(domain: str) -> set:
+    """DNS pasivo de AlienVault OTX (sin key)."""
+    names = set()
+    info("AlienVault OTX passive DNS...")
+    r = get(f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns",
+            timeout=30)
+    if r is not None and r.status_code == 200:
+        try:
+            for rec in r.json().get("passive_dns", []):
+                h = str(rec.get("hostname", "")).strip().lower().lstrip("*.")
+                if h == domain or h.endswith("." + domain):
+                    names.add(h)
+            ok(f"OTX: {len(names)} nombres únicos")
+        except Exception as e:
+            err(f"OTX JSON inválido: {e}")
+    elif r is not None:
+        warn(f"OTX HTTP {r.status_code}")
+    return names
+
+
+def subdomain_recon():
+    banner("MÓDULO  — Subdominios (pasivo: crt.sh + OTX)")
+    domain = CONFIG["target_domain"]
+
+    sources = defaultdict(set)
+    for n in _collect_crtsh(domain):
+        sources[n].add("crt.sh")
+    for n in _collect_otx(domain):
+        sources[n].add("otx")
+    sources.pop(domain, None)   # el apex ya se cubre en dns_recon
+
+    if not sources:
+        warn("No se encontraron subdominios")
+        REPORT["subdomains"] = []
+        return []
+
+    ok(f"Subdominios únicos encontrados: {len(sources)}")
+
+    # Resolver primero los de mayor interés (no productivos), luego alfabético
+    def _label(n):
+        return n[: -(len(domain) + 1)]
+
+    ordered = sorted(sources, key=lambda n: (not NONPROD_RE.search(_label(n)), n))
+    limit = CONFIG["subdomain_max_resolve"]
+    to_resolve = ordered[:limit]
+    if len(ordered) > limit:
+        warn(f"Resolviendo solo {limit} de {len(ordered)} (SUBDOMAIN_MAX_RESOLVE en .env)")
+
+    resolved, takeover, nonprod = [], [], []
+    for sub in to_resolve:
+        r = get("https://dns.google/resolve", params={"name": sub, "type": "A"})
+        ips, cnames, status = [], [], None
+        if r is not None:
+            try:
+                data = r.json()
+                status = data.get("Status")
+                for a in data.get("Answer", []):
+                    if a.get("type") == 1:
+                        ips.append(a["data"])
+                    elif a.get("type") == 5:
+                        cnames.append(a["data"].rstrip(".").lower())
+            except Exception:
+                pass
+
+        entry = {
+            "subdomain": sub,
+            "ip": ", ".join(ips) if ips else "—",
+            "cname": ", ".join(cnames),
+            "alive_dns": bool(ips),
+            "sources": sorted(sources[sub]),
+        }
+        resolved.append(entry)
+
+        if ips:
+            ok(f"  {sub} → {entry['ip']}" + (f"  (CNAME {entry['cname']})" if cnames else ""))
+        else:
+            info(f"  {sub} sin A (status={status})" + (f" CNAME {entry['cname']}" if cnames else ""))
+
+        # Candidato a takeover: CNAME a proveedor vulnerable y sin resolución
+        if cnames and not ips and any(p in c for c in cnames for p in TAKEOVER_PROVIDERS):
+            takeover.append(entry)
+            warn(f"  POSIBLE TAKEOVER: {sub} → {entry['cname']}")
+
+        if NONPROD_RE.search(_label(sub)):
+            nonprod.append(entry)
+
+    # Los no resueltos por el límite se registran igualmente (sin IP)
+    for sub in ordered[limit:]:
+        resolved.append({"subdomain": sub, "ip": "—", "cname": "", "alive_dns": False,
+                         "sources": sorted(sources[sub]), "unresolved_by_limit": True})
+
+    REPORT["subdomains"] = resolved
+    live = [e for e in resolved if e["alive_dns"]]
+    ok(f"Con resolución DNS: {len(live)} / {len(to_resolve)} resueltos")
+
+    add_finding(
+        f"{len(resolved)} subdominios descubiertos vía Certificate Transparency / DNS pasivo",
+        f"{len(live)} resuelven actualmente. Cada subdominio amplía la superficie de ataque "
+        "y debe estar en el inventario de activos.",
+        "INFO",
+        "crt.sh / AlienVault OTX",
+        "\n".join(e["subdomain"] for e in resolved[:25]),
+    )
+
+    if nonprod:
+        REPORT["shadow_it"].extend(
+            {"url": e["subdomain"], "type": "Entorno no productivo (subdominio)", "status": "dns"}
+            for e in nonprod
+        )
+        add_finding(
+            f"{len(nonprod)} subdominios de entornos no productivos o administrativos",
+            "Nombres que sugieren dev/test/staging/admin/CI-CD. Suelen tener menos controles "
+            "y datos reales; confirmar que no estén expuestos a Internet sin autenticación.",
+            "MEDIUM",
+            "crt.sh / AlienVault OTX",
+            "\n".join(f"{e['subdomain']}  [{e['ip']}]" for e in nonprod[:20]),
+        )
+
+    if takeover:
+        add_finding(
+            f"{len(takeover)} posibles subdomain takeover (CNAME huérfano)",
+            "El subdominio apunta por CNAME a un servicio de terceros pero no resuelve a una IP. "
+            "Candidato a toma de control si el recurso fue dado de baja. Verificar manualmente "
+            "en el proveedor antes de clasificar como confirmado.",
+            "HIGH",
+            "DNS (DoH)",
+            "\n".join(f"{e['subdomain']} → {e['cname']}" for e in takeover[:15]),
+        )
+
+    return resolved
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  MÓDULO  — Email Harvesting (Hunter.io)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -379,7 +610,6 @@ def harvest_emails():
 
     if not CONFIG["hunter_key"]:
         warn("HUNTER_KEY no configurado — usando búsqueda pública alternativa")
-        # Búsqueda pública via Wayback CDX
         info("Buscando emails en texto archivado (Wayback CDX)...")
         r = get(
             "http://web.archive.org/cdx/search/cdx",
@@ -398,12 +628,9 @@ def harvest_emails():
                     r'[a-zA-Z0-9._%+\-]+@' + re.escape(domain),
                     re.IGNORECASE
                 )
-                # Solo reportar los patrones encontrados en URLs
                 found_in_urls = set()
                 for item in urls:
-                    url_str = str(item)
-                    matches = email_pattern.findall(url_str)
-                    found_in_urls.update(matches)
+                    found_in_urls.update(email_pattern.findall(str(item)))
                 if found_in_urls:
                     emails = [{"email": e, "source": "wayback"} for e in found_in_urls]
                     ok(f"Emails encontrados en Wayback: {list(found_in_urls)}")
@@ -412,18 +639,13 @@ def harvest_emails():
         REPORT["emails"] = emails
         return emails
 
-    # Hunter.io API
     info(f"Consultando Hunter.io para @{domain}")
     r = get(
         "https://api.hunter.io/v2/domain-search",
-        params={
-            "domain": domain,
-            "api_key": CONFIG["hunter_key"]
-        }
+        params={"domain": domain, "api_key": CONFIG["hunter_key"]}
     )
     if r and r.status_code == 200:
         data = r.json().get("data", {})
-        print(data)
         raw_emails = data.get("emails", [])
         pattern = data.get("pattern", "unknown")
         ok(f"Patrón de email corporativo: {pattern}@{domain}")
@@ -464,7 +686,6 @@ def wayback_recon():
     endpoints = []
     interesting = []
 
-    # CDX API — todas las URLs indexadas
     info("Consultando Wayback CDX API...")
     r = get(
         "http://web.archive.org/cdx/search/cdx",
@@ -484,7 +705,6 @@ def wayback_recon():
     except Exception:
         return []
 
-    # Patrones de interés para Shadow IT
     interesting_patterns = {
         r"/admin":           "Panel de administración",
         r"/wp-admin":        "WordPress admin",
@@ -506,7 +726,7 @@ def wayback_recon():
     }
 
     seen = set()
-    for row in rows[1:]:  # primera fila son headers
+    for row in rows[1:]:
         if len(row) < 2:
             continue
         url, status = row[0], row[1]
@@ -527,7 +747,7 @@ def wayback_recon():
     if interesting:
         shadow_it = [i for i in interesting if any(
             kw in i["type"].lower() for kw in
-            ["staging", "dev", "test", "interno", "backup", "env", "git"]
+            ["no productivo", "interno", "backup", ".env", "git"]
         )]
         if shadow_it:
             REPORT["shadow_it"].extend(shadow_it)
@@ -543,6 +763,7 @@ def wayback_recon():
     REPORT["wayback_endpoints"] = interesting
     return interesting
 
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  MÓDULO  — Cloud Storage (S3, GCS, Azure Blob)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -553,13 +774,10 @@ def check_cloud_storage():
 
     for variant in CONFIG["bucket_variants"]:
         targets = [
-            # AWS S3
             {"url": f"https://{variant}.s3.amazonaws.com", "provider": "AWS S3"},
             {"url": f"https://s3.amazonaws.com/{variant}", "provider": "AWS S3 (path)"},
-            # Google Cloud Storage
             {"url": f"https://{variant}.storage.googleapis.com", "provider": "GCS"},
             {"url": f"https://storage.googleapis.com/{variant}", "provider": "GCS (path)"},
-            # Azure Blob
             {"url": f"https://{variant}.blob.core.windows.net", "provider": "Azure Blob"},
         ]
 
@@ -602,7 +820,7 @@ def check_cloud_storage():
                     t["url"]
                 )
 
-            elif r.status_code == 301 or r.status_code == 307:
+            elif r.status_code in (301, 307):
                 info(f"  Redirect detectado: {t['url']} → {r.headers.get('Location','')}")
 
     info(f"Revisados {len(CONFIG['bucket_variants'])} variantes × 5 providers = "
@@ -637,7 +855,6 @@ def github_dorks():
         f'"{CONFIG["target_domain"]}" credentials',
     ]
 
-    # GitHub Search API — con token (30 req/min) o sin token (10 req/min)
     gh_headers = {
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": "OSINT-SecurityAudit",
@@ -647,6 +864,7 @@ def github_dorks():
         info("GitHub Search API autenticada via .env (GITHUB_TOKEN) — 30 req/min")
     else:
         info("GitHub Search API sin token (GITHUB_TOKEN no en .env) — 10 req/min")
+        warn("La búsqueda de código en GitHub normalmente requiere token")
 
     for dork in dorks:
         r = get(
@@ -663,7 +881,7 @@ def github_dorks():
             continue
 
         if r.status_code == 422:
-            continue  # Query no válida
+            continue
 
         try:
             data = r.json()
@@ -697,7 +915,6 @@ def github_dorks():
             "\n".join([f["url"] for f in findings[:10] if f.get("url")])
         )
 
-    # URLs para revisión manual (GitHub no permite scraping de contenido sin auth)
     info("\nURLs de búsqueda manual recomendadas (abrir en navegador):")
     manual_dorks = [
         f"https://github.com/search?q={org}+password&type=code",
@@ -713,34 +930,27 @@ def github_dorks():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  MÓDULO  — VirusTotal (Relaciones de Dominio)
+#  MÓDULO  — VirusTotal (Reputación de Dominio)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def virustotal_recon():
-    banner("MÓDULO  — VirusTotal — Relaciones de Dominio e IPs")
+    banner("MÓDULO  — VirusTotal — Reputación de Dominio")
     domain = CONFIG["target_domain"]
     results = {}
 
-    # VirusTotal API pública (sin key) — consulta de dominio
+    if not CONFIG["virustotal_key"]:
+        info("VIRUSTOTAL_KEY no configurada — la API v3 la requiere")
+        info("Registra gratis en: https://www.virustotal.com/gui/join-us")
+        REPORT["virustotal"] = results
+        return results
+
     info(f"Consultando VirusTotal para {domain}")
+    r = get(f"https://www.virustotal.com/api/v3/domains/{domain}",
+            headers={"x-apikey": CONFIG["virustotal_key"]})
 
-    # Endpoint público (sin API key, info limitada)
-    r = get(f"https://www.virustotal.com/vtapi/v2/domain/report",
-            params={"domain": domain, "apikey": "public"})
-
-    # Alternativa: usar la API v3 pública (sin key para info básica)
-    vt_key = CONFIG["virustotal_key"] or "public"
-    if CONFIG["virustotal_key"]:
-        info("VirusTotal autenticado via .env (VIRUSTOTAL_KEY)")
-    else:
-        info("VirusTotal sin key (VIRUSTOTAL_KEY no en .env) — info básica solamente")
-    r2 = get(f"https://www.virustotal.com/api/v3/domains/{domain}",
-             headers={"x-apikey": vt_key})
-
-    if r2 and r2.status_code == 200:
+    if r and r.status_code == 200:
         try:
-            data = r2.json()
-            attrs = data.get("data", {}).get("attributes", {})
+            attrs = r.json().get("data", {}).get("attributes", {})
             results = {
                 "reputation": attrs.get("reputation", 0),
                 "categories": attrs.get("categories", {}),
@@ -754,37 +964,33 @@ def virustotal_recon():
             ok(f"Registrar: {results['registrar']}")
             if results["categories"]:
                 ok(f"Categorías: {results['categories']}")
-            stats = results.get("last_analysis_stats", {})
-            malicious = stats.get("malicious", 0)
+            malicious = results["last_analysis_stats"].get("malicious", 0)
             if malicious > 0:
                 add_finding(
                     f"Dominio marcado como malicioso en {malicious} motores AV",
                     "El dominio tiene detecciones en VirusTotal.",
                     "CRITICAL",
                     "VirusTotal",
-                    json.dumps(stats)
+                    json.dumps(results["last_analysis_stats"])
                 )
         except Exception as e:
             err(f"Error parseando VT: {e}")
-    else:
-        info("VirusTotal requiere API key para consultas completas")
-        info("Registra gratis en: https://www.virustotal.com/gui/join-us")
+    elif r:
+        warn(f"VirusTotal HTTP {r.status_code}")
 
     REPORT["virustotal"] = results
     return results
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  MÓDULO  — HuggingFace NER (Extracción de Entidades con IA)
+#  MÓDULO  — Gemini NER (Extracción de Entidades con IA)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def ai_ner_extraction():
-    banner("MÓDULO  — HuggingFace NER — Extracción de Entidades con IA")
+    banner("MÓDULO  — Gemini NER — Extracción de Entidades con IA")
 
-    # Construir corpus de texto OSINT recolectado
     corpus_parts = []
 
-    # Agregar emails como texto
     for email_entry in REPORT["emails"]:
         if isinstance(email_entry, dict):
             parts = [
@@ -795,11 +1001,9 @@ def ai_ner_extraction():
             ]
             corpus_parts.append(" ".join(filter(None, parts)))
 
-    # Agregar DNS TXT records
     for record in REPORT["dns_records"].get("TXT", []):
         corpus_parts.append(record)
 
-    # Agregar findings
     for f in REPORT["findings"]:
         corpus_parts.append(f"{f['title']}. {f['description']}")
 
@@ -809,28 +1013,25 @@ def ai_ner_extraction():
             f"under OSINT analysis. Slug: {CONFIG['target_slug']}."
         ]
 
-    corpus = " ".join(corpus_parts)[:1000]  # límite de tokens del modelo
+    corpus = "\n".join(corpus_parts)[:6000]
+    info(f"Procesando {len(corpus)} caracteres de texto OSINT con {CONFIG['gemini_model']}...")
 
-    info(f"Procesando {len(corpus)} caracteres de texto OSINT con bert-base-NER...")
-
-    result = hf_inference(
-        "dslim/bert-base-NER",
-        {"inputs": corpus}
+    system = (
+        "Eres un extractor de entidades nombradas (NER) para análisis OSINT. "
+        "Extrae SOLO entidades que aparezcan literalmente en el texto; no inventes ni infieras. "
+        "Responde únicamente con JSON."
     )
+    prompt = f"""Extrae las entidades del siguiente texto y devuélvelas con este esquema exacto:
+{{"PER": [personas], "ORG": [organizaciones/productos/servicios], "LOC": [ubicaciones], "MISC": [otras entidades relevantes]}}
+Listas sin duplicados; listas vacías si no hay entidades de ese tipo.
 
-    if not result or isinstance(result, dict) and "error" in result:
-        warn("NER no disponible (verifica HF_TOKEN)")
+TEXTO:
+{corpus}"""
+
+    result = gemini_json(prompt, system=system, temperature=0.0)
+    if not isinstance(result, dict):
+        warn("NER no disponible (verifica GEMINI_API_KEY)")
         return {}
-
-    # Agrupar por tipo de entidad
-    entities = defaultdict(set)
-    if isinstance(result, list):
-        for ent in result:
-            if isinstance(ent, dict):
-                label = ent.get("entity_group", ent.get("entity", "MISC"))
-                word = ent.get("word", "").replace("##", "")
-                if word and len(word) > 2:
-                    entities[label].add(word)
 
     entity_map = {
         "PER": "Personas",
@@ -839,28 +1040,34 @@ def ai_ner_extraction():
         "MISC": "Miscelánea",
     }
 
-    for label, words in entities.items():
-        display = entity_map.get(label, label)
-        ok(f"  {display}: {', '.join(list(words)[:8])}")
-        REPORT["entities"][display] = list(words)
+    entities = {}
+    for label, display in entity_map.items():
+        words = result.get(label, [])
+        if not isinstance(words, list):
+            continue
+        words = list(dict.fromkeys(str(w).strip() for w in words if str(w).strip()))
+        if words:
+            entities[label] = words
+            ok(f"  {display}: {', '.join(words[:8])}")
+            REPORT["entities"][display] = words
 
     if entities.get("PER"):
         add_finding(
-            f"Personas identificadas via NER en datos OSINT",
-            f"El modelo NER identificó personas: {', '.join(list(entities['PER'])[:10])}",
+            "Personas identificadas via NER en datos OSINT",
+            f"El modelo NER identificó personas: {', '.join(entities['PER'][:10])}",
             "INFO",
-            "HuggingFace / bert-base-NER",
+            f"Gemini / {CONFIG['gemini_model']}",
         )
 
-    return dict(entities)
+    return entities
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  MÓDULO  — HuggingFace Zero-Shot Classification (Clasificación de Riesgos)
+#  MÓDULO  — Gemini Clasificación de Riesgos (una sola llamada por lote)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def ai_risk_classification():
-    banner("MÓDULO  — HuggingFace — Clasificación Zero-Shot de Riesgos")
+    banner("MÓDULO  — Gemini — Clasificación de Riesgos")
 
     candidate_labels = [
         "credential leak",
@@ -872,54 +1079,80 @@ def ai_risk_classification():
         "low risk information",
     ]
 
-    classified = []
-    texts_to_classify = [f["description"] for f in REPORT["findings"]][:8]
-
-    if not texts_to_classify:
-        texts_to_classify = [
+    texts = [f["description"] for f in REPORT["findings"]][:8]
+    if not texts:
+        texts = [
             f"Exposed subdomain pointing to {CONFIG['target_domain']}",
             f"Email addresses found for {CONFIG['target_org']} ({CONFIG['target_slug']}) employees",
         ]
 
-    for text in texts_to_classify:
-        info(f"Clasificando: {text[:60]}...")
-        result = hf_inference(
-            "facebook/bart-large-mnli",
-            {
-                "inputs": text,
-                "parameters": {"candidate_labels": candidate_labels}
-            }
-        )
+    info(f"Clasificando {len(texts)} textos en una sola llamada...")
 
-        if result and isinstance(result, dict) and "labels" in result:
-            top_label = result["labels"][0]
-            top_score = result["scores"][0]
-            ok(f"  → {top_label} (confianza: {top_score:.2%})")
+    numbered = "\n".join(f"{i}: {t[:300]}" for i, t in enumerate(texts))
+    system = (
+        "Eres un analista de riesgos de ciberseguridad. Clasificas hallazgos OSINT "
+        "en exactamente una categoría de una lista cerrada. Responde únicamente con JSON."
+    )
+    prompt = f"""Categorías permitidas: {json.dumps(candidate_labels)}
+
+Para cada texto numerado devuelve un arreglo JSON de objetos:
+{{"index": <int>, "category": "<una categoría permitida>", "confidence": <número 0 a 1>,
+  "alternatives": [{{"category": "...", "confidence": 0.0}}, ...]}}   (hasta 2 alternativas)
+
+TEXTOS:
+{numbered}"""
+
+    result = gemini_json(prompt, system=system, temperature=0.0)
+    classified = []
+
+    if isinstance(result, dict):
+        result = result.get("results") or result.get("classifications") or []
+
+    if isinstance(result, list):
+        for item in result:
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item.get("index"))
+                text = texts[idx]
+            except (TypeError, ValueError, IndexError):
+                continue
+            cat = item.get("category")
+            if cat not in candidate_labels:
+                continue
+            conf = float(item.get("confidence", 0) or 0)
+            alts = [
+                (a.get("category"), round(float(a.get("confidence", 0) or 0), 3))
+                for a in item.get("alternatives", [])
+                if isinstance(a, dict) and a.get("category") in candidate_labels
+            ]
+            ok(f"  [{idx}] {text[:50]}... → {cat} ({conf:.0%})")
             classified.append({
                 "text": text[:80],
-                "top_category": top_label,
-                "confidence": round(top_score, 3),
-                "all_labels": list(zip(result["labels"][:3], [round(s,3) for s in result["scores"][:3]])),
+                "top_category": cat,
+                "confidence": round(conf, 3),
+                "all_labels": [(cat, round(conf, 3))] + alts,
             })
-        else:
-            warn("Clasificación no disponible para este texto")
+    else:
+        warn("Clasificación no disponible (verifica GEMINI_API_KEY)")
 
     REPORT["risk_classifications"] = classified
     return classified
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  MÓDULO  — AI Correlation (Síntesis con Claude API)
+#  MÓDULO  — Gemini Correlation (Síntesis de Hallazgos)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def ai_correlation():
     banner("MÓDULO  — Síntesis IA — Correlación de Hallazgos")
-    info("Usando Claude API para correlacionar y priorizar hallazgos...")
+    info(f"Usando Gemini ({CONFIG['gemini_model']}) para correlacionar y priorizar hallazgos...")
 
-    # Preparar resumen de hallazgos para el LLM
     findings_summary = json.dumps({
         "target": CONFIG["target_org"],
         "subdomains_found": len(REPORT["subdomains"]),
+        "subdomains_live": len([s for s in REPORT["subdomains"] if s.get("alive_dns")]),
+        "subdomains_sample": [s["subdomain"] for s in REPORT["subdomains"][:30]],
         "emails_found": len(REPORT["emails"]),
         "exposed_buckets": len([b for b in REPORT["exposed_buckets"] if b.get("status") == "PUBLIC"]),
         "github_findings": len(REPORT["github_findings"]),
@@ -927,10 +1160,13 @@ def ai_correlation():
         "findings": REPORT["findings"][:10],
         "entities": dict(REPORT["entities"]),
         "dns_technologies": REPORT["dns_records"].get("TXT", [])[:5],
-    }, indent=2)
+    }, indent=2, ensure_ascii=False)
 
-    prompt = f"""Eres un analista senior de ciberseguridad y OSINT. 
-Analiza los siguientes hallazgos de reconocimiento pasivo para la organización "{CONFIG['target_org']}" ({CONFIG['target_domain']}) 
+    system = (
+        "Eres un analista senior de ciberseguridad y OSINT. Basas tu análisis únicamente "
+        "en los datos proporcionados; si algo no está en los datos, dilo en lugar de suponerlo."
+    )
+    prompt = f"""Analiza los siguientes hallazgos de reconocimiento pasivo para la organización "{CONFIG['target_org']}" ({CONFIG['target_domain']})
 y genera un análisis ejecutivo conciso en español que incluya:
 
 1. Resumen de la superficie de ataque encontrada
@@ -944,36 +1180,21 @@ DATOS OSINT RECOLECTADOS:
 
 Responde en formato estructurado, conciso y accionable. Máximo 400 palabras."""
 
-    try:
-        r = requests.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={"Content-Type": "application/json"},
-            json={
-                "model": "claude-sonnet-4-20250514",
-                "max_tokens": 1000,
-                "messages": [{"role": "user", "content": prompt}],
-            },
-            timeout=30,
-        )
-        if r.status_code == 200:
-            content = r.json().get("content", [{}])[0].get("text", "")
-            ok("Análisis IA generado exitosamente")
-            print(f"\n{Fore.CYAN}{'─'*60}{Style.RESET_ALL}")
-            print(content)
-            print(f"{Fore.CYAN}{'─'*60}{Style.RESET_ALL}\n")
-            REPORT["ai_summary"] = content
-            return content
-        else:
-            warn(f"Claude API status: {r.status_code}")
-    except Exception as e:
-        err(f"Error en Claude API: {e}")
+    content = gemini_generate(prompt, system=system, temperature=0.3, max_tokens=4096)
+    if content:
+        ok("Análisis IA generado exitosamente")
+        print(f"\n{Fore.CYAN}{'─'*60}{Style.RESET_ALL}")
+        print(content)
+        print(f"{Fore.CYAN}{'─'*60}{Style.RESET_ALL}\n")
+        REPORT["ai_summary"] = content
+        return content
 
     # Fallback: síntesis basada en reglas
     summary = f"""
 ## Síntesis OSINT — {CONFIG['target_org']} ({CONFIG['target_domain']})
 
 **Superficie de ataque:**
-- {len(REPORT['subdomains'])} subdominios activos identificados
+- {len(REPORT['subdomains'])} subdominios descubiertos
 - {len(REPORT['emails'])} emails corporativos expuestos
 - {len(REPORT['exposed_buckets'])} recursos cloud identificados
 - {len(REPORT['github_findings'])} menciones en repositorios públicos
@@ -995,7 +1216,6 @@ def generate_report():
     banner("MÓDULO  — Generación de Reporte Ejecutivo")
 
     now = datetime.datetime.now(datetime.timezone.utc)
-    # Crear carpeta "reportes" si no existe
     reportes_dir = Path("reportes")
     reportes_dir.mkdir(exist_ok=True)
     report_path = reportes_dir / f"osint_report_{CONFIG['target_slug']}_{now.strftime('%Y%m%d_%H%M')}.md"
@@ -1017,14 +1237,14 @@ def generate_report():
 |-------|-------|
 | Fecha | {now.strftime('%Y-%m-%d %H:%M UTC')} |
 | Metodología | Reconocimiento pasivo + semi-activo |
-| Herramientas | crt.sh, Wayback Machine, Shodan, Hunter.io, HuggingFace AI |
+| Herramientas | Google DNS-over-HTTPS, crt.sh, AlienVault OTX, Wayback Machine, Hunter.io, GitHub, VirusTotal, Gemini ({CONFIG['gemini_model']}) |
 | Clasificación | CONFIDENCIAL — Uso interno |
 
 ---
 
 ## Resumen Ejecutivo
 
-{REPORT.get('ai_summary', 'Ver hallazgos detallados a continuación.')}
+{REPORT.get('ai_summary') or 'Ver hallazgos detallados a continuación.'}
 
 ---
 
@@ -1032,7 +1252,7 @@ def generate_report():
 
 | Métrica | Valor |
 |---------|-------|
-| Subdominios activos | {len(REPORT['subdomains'])} |
+| Subdominios descubiertos | {len(REPORT['subdomains'])} |
 | Emails corporativos expuestos | {len(REPORT['emails'])} |
 | Recursos cloud identificados | {len(REPORT['exposed_buckets'])} |
 | Findings en GitHub | {len(REPORT['github_findings'])} |
@@ -1061,44 +1281,51 @@ def generate_report():
 
 """
         if finding.get("evidence"):
-            evidence_preview = finding["evidence"][:300]
-            md += f"**Evidencia:**\n```\n{evidence_preview}\n```\n\n"
+            md += f"**Evidencia:**\n```\n{finding['evidence'][:300]}\n```\n\n"
 
         md += "---\n\n"
 
-    # Subdominios
-    md += "## Subdominios Activos\n\n"
+    # Clasificación IA de riesgos
+    if REPORT["risk_classifications"]:
+        md += "## Clasificación de Riesgos (IA)\n\n"
+        md += "| Texto | Categoría | Confianza |\n|-------|-----------|-----------|\n"
+        for c in REPORT["risk_classifications"]:
+            txt = c["text"].replace("|", "\\|").replace("\n", " ")
+            md += f"| {txt} | {c['top_category']} | {c['confidence']:.0%} |\n"
+        md += "\n"
+
+    md += "## Subdominios Descubiertos\n\n"
     if REPORT["subdomains"]:
-        md += "| Subdominio | IP |\n|-----------|----|\n"
-        for s in REPORT["subdomains"][:30]:
-            md += f"| `{s['subdomain']}` | `{s['ip']}` |\n"
+        md += "| Subdominio | IP | CNAME | Fuente |\n|-----------|----|-------|--------|\n"
+        for s in REPORT["subdomains"][:50]:
+            md += (f"| `{s['subdomain']}` | `{s['ip']}` | "
+                   f"{('`' + s['cname'] + '`') if s.get('cname') else ''} | "
+                   f"{', '.join(s.get('sources', []))} |\n")
+        if len(REPORT["subdomains"]) > 50:
+            md += f"\n_Mostrando 50 de {len(REPORT['subdomains'])}; ver JSON para el listado completo._\n"
     else:
         md += "_No se encontraron subdominios resolvibles._\n"
 
-    # DNS
     md += "\n## Registros DNS\n\n"
     for rtype, values in REPORT["dns_records"].items():
         md += f"**{rtype}:** {', '.join(values[:5])}\n\n"
 
-    # Emails
     md += "## Emails Corporativos Expuestos\n\n"
     if REPORT["emails"]:
         md += "| Email | Nombre | Cargo | Confianza |\n|-------|--------|-------|-----------|\n"
         for e in REPORT["emails"][:20]:
             if isinstance(e, dict):
                 md += (f"| `{e.get('email','')}` | "
-                       f"{e.get('first_name','')} {e.get('last_name','')} | "
-                       f"{e.get('position','N/A')} | {e.get('confidence','?')}% |\n")
+                       f"{e.get('first_name') or ''} {e.get('last_name') or ''} | "
+                       f"{e.get('position') or 'N/A'} | {e.get('confidence','?')}% |\n")
     else:
         md += "_No se encontraron emails._\n"
 
-    # Entities IA
     md += "\n## Entidades Extraídas con IA (NER)\n\n"
     for category, items in REPORT["entities"].items():
         if items:
             md += f"**{category}:** {', '.join(list(items)[:10])}\n\n"
 
-    # Shadow IT
     md += "## Shadow IT Detectado\n\n"
     if REPORT["shadow_it"]:
         for item in REPORT["shadow_it"][:15]:
@@ -1106,7 +1333,6 @@ def generate_report():
     else:
         md += "_No se detectaron elementos de Shadow IT en este scan._\n"
 
-    # Recomendaciones
     md += """
 ## Recomendaciones de Remediación
 
@@ -1134,17 +1360,15 @@ Este reporte fue generado mediante reconocimiento **exclusivamente pasivo y semi
 No se realizó ningún ataque, exploit ni acceso no autorizado.
 Todas las fuentes consultadas son públicas y legalmente accesibles.
 
-**Herramientas:** crt.sh · Wayback Machine · Shodan InternetDB · Hunter.io ·
-GitHub Search · VirusTotal · HuggingFace (bert-base-NER, bart-large-mnli) ·
-Google DNS-over-HTTPS · Claude API
+**Herramientas:** Google DNS-over-HTTPS · crt.sh · AlienVault OTX · Wayback Machine · Hunter.io ·
+GitHub Search · VirusTotal · Google Gemini API
 
-*Reporte generado automáticamente por OSINT-Pipeline v1.0*
+*Reporte generado automáticamente por OSINT-Pipeline v1.2 (Gemini)*
 """
 
     report_path.write_text(md, encoding="utf-8")
     ok(f"Reporte guardado: {report_path}")
 
-    # También guardar JSON crudo
     json_path = report_path.with_suffix(".json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(REPORT, f, indent=2, ensure_ascii=False, default=str)
@@ -1160,74 +1384,44 @@ Google DNS-over-HTTPS · Claude API
 def main():
     print(f"""
 {Fore.CYAN}╔══════════════════════════════════════════════════════════════════════╗
-║        OSINT CON ESTEROIDES — Pipeline IA Automatizado              ║
+║        OSINT CON ESTEROIDES — Pipeline IA Automatizado (Gemini)     ║
 ║        Objetivo: {CONFIG['target_org']:<38}         ║
 ║        Dominio:  {CONFIG['target_domain']:<38}         ║
 ╚══════════════════════════════════════════════════════════════════════╝{Style.RESET_ALL}
 """)
 
-    # Verificar configuración
-    if not CONFIG["hf_token"]:
-        warn("HF_TOKEN no configurado — módulos IA deshabilitados")
-        warn("Configura: export HF_TOKEN=hf_tu_token_aqui")
-        warn("Token gratis en: https://huggingface.co/settings/tokens")
+    if not CONFIG["gemini_key"]:
+        warn("GEMINI_API_KEY no configurado — módulos IA deshabilitados")
+        warn("Key gratis en: https://aistudio.google.com/api-keys")
 
     start = time.time()
 
-    # ─── Ejecutar pipeline ───────────────────────────────────────────────────
-
-    try:
-        dns_recon()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
-
-    try:
-        harvest_emails()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
-
-    try:
-        wayback_recon()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
-
-    try:
-        check_cloud_storage()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
-
-    try:
-        github_dorks()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
-
-    try:
-        virustotal_recon()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
-
-    try:
-        ai_ner_extraction()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
-
-    try:
-        ai_risk_classification()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
-
-    try:
-        ai_correlation()
-    except Exception as e:
-        err(f"Módulo  falló: {e}")
+    steps = [
+        ("DNS", dns_recon),
+        ("Subdominios", subdomain_recon),
+        ("Emails", harvest_emails),
+        ("Wayback", wayback_recon),
+        ("Cloud Storage", check_cloud_storage),
+        ("GitHub", github_dorks),
+        ("VirusTotal", virustotal_recon),
+        ("NER (Gemini)", ai_ner_extraction),
+        ("Clasificación (Gemini)", ai_risk_classification),
+        ("Correlación (Gemini)", ai_correlation),
+    ]
+    for name, fn in steps:
+        try:
+            fn()
+        except Exception as e:
+            err(f"Módulo {name} falló: {e}")
+            log.exception("Módulo %s falló", name)
 
     try:
         report_path = generate_report()
     except Exception as e:
-        err(f"Módulo  falló: {e}")
+        err(f"Generación de reporte falló: {e}")
+        log.exception("generate_report falló")
         report_path = "N/A"
 
-    # ─── Resumen final ───────────────────────────────────────────────────────
     elapsed = time.time() - start
     banner("PIPELINE COMPLETO")
     ok(f"Tiempo total: {elapsed:.1f}s")
