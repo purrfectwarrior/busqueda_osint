@@ -13,6 +13,7 @@ USO:
            target_domain=tudominio.com
            GEMINI_API_KEY=tu_key_de_aistudio       # https://aistudio.google.com/api-keys
            GEMINI_MODEL=gemini-2.5-flash           # opcional
+           SHODAN_KEY=...                          # opcional (sin key usa InternetDB)
            HUNTER_KEY=...                          # opcional
            VIRUSTOTAL_KEY=...                      # opcional
            GITHUB_TOKEN=...                        # opcional
@@ -23,6 +24,7 @@ USO:
 MÓDULOS:
     1. DNS Recon              — registros A, MX, TXT, NS (Google DoH)
     1b. Subdomain Recon       — crt.sh + AlienVault OTX (pasivo) + resolución DoH
+    1c. Shodan Recon          — InternetDB (sin key) o API (con SHODAN_KEY)
     2. Email Harvesting       — Hunter.io API
     3. Wayback Machine        — endpoints y rutas históricas
     4. S3/GCS/Azure Check     — almacenamiento cloud expuesto
@@ -40,6 +42,7 @@ import json
 import time
 import logging
 import datetime
+import ipaddress
 from pathlib import Path
 from typing import Optional
 from collections import defaultdict
@@ -155,6 +158,7 @@ CONFIG = {
     # ── API Keys — todas leídas desde .env ──────────────────────────────
     "gemini_key":     os.getenv("GEMINI_API_KEY", ""),   # aistudio.google.com/api-keys
     "gemini_model":   os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+    "shodan_key":     os.getenv("SHODAN_KEY", ""),       # account.shodan.io
     "hunter_key":     os.getenv("HUNTER_KEY", ""),
     "virustotal_key": os.getenv("VIRUSTOTAL_KEY", ""),
     "github_token":   os.getenv("GITHUB_TOKEN", ""),
@@ -165,6 +169,9 @@ CONFIG = {
 
     # Máximo de subdominios a resolver por DoH (cada uno = 1 consulta + delay)
     "subdomain_max_resolve": int(os.getenv("SUBDOMAIN_MAX_RESOLVE", "100")),
+
+    # Máximo de IPs a consultar en Shodan
+    "shodan_max_ips": int(os.getenv("SHODAN_MAX_IPS", "30")),
 }
 
 REPORT = {
@@ -597,6 +604,197 @@ def subdomain_recon():
         )
 
     return resolved
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  MÓDULO  — Shodan (exposición de servicios por IP, sin tocar al objetivo)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Puertos que no deberían estar expuestos a Internet
+RISKY_PORTS = {
+    21: "FTP", 23: "Telnet", 111: "rpcbind", 139: "NetBIOS", 445: "SMB",
+    873: "rsync", 1433: "MSSQL", 1521: "Oracle", 2049: "NFS",
+    2375: "Docker API sin TLS", 3306: "MySQL", 3389: "RDP", 5432: "PostgreSQL",
+    5601: "Kibana", 5900: "VNC", 5984: "CouchDB", 5985: "WinRM",
+    6379: "Redis", 9200: "Elasticsearch", 11211: "Memcached", 27017: "MongoDB",
+}
+
+_SHODAN_STATE = {"api_ok": True}
+
+
+def _shodan_lookup(ip: str) -> Optional[dict]:
+    """Consulta Shodan para una IP. Con SHODAN_KEY usa la API; si la key no sirve
+    (401/402/403) o no hay key, cae a Shodan InternetDB (gratis, sin auth)."""
+    if CONFIG["shodan_key"] and _SHODAN_STATE["api_ok"]:
+        r = get(f"https://api.shodan.io/shodan/host/{ip}",
+                params={"key": CONFIG["shodan_key"]})
+        if r is not None and r.status_code == 200:
+            try:
+                d = r.json()
+                products = sorted({
+                    f"{x.get('product')} {x.get('version', '')}".strip()
+                    for x in d.get("data", []) if x.get("product")
+                })
+                return {
+                    "ip": ip,
+                    "ports": sorted(d.get("ports", [])),
+                    "hostnames": d.get("hostnames", []),
+                    "org": d.get("org"),
+                    "isp": d.get("isp"),
+                    "os": d.get("os"),
+                    "products": products,
+                    "vulns": sorted(d.get("vulns", []) or []),
+                    "tags": d.get("tags", []),
+                    "source": "shodan-api",
+                }
+            except Exception as e:
+                err(f"Shodan API JSON inválido ({ip}): {e}")
+        elif r is not None and r.status_code == 404:
+            return {"ip": ip, "ports": [], "hostnames": [], "vulns": [], "tags": [],
+                    "products": [], "source": "shodan-api", "note": "sin datos"}
+        elif r is not None and r.status_code in (401, 402, 403):
+            warn(f"Shodan API HTTP {r.status_code} (key inválida o plan sin acceso a host lookup) "
+                 "— usando InternetDB")
+            _SHODAN_STATE["api_ok"] = False
+        elif r is not None:
+            warn(f"Shodan API HTTP {r.status_code} para {ip} — usando InternetDB")
+
+    r = get(f"https://internetdb.shodan.io/{ip}")
+    if r is None:
+        return None
+    if r.status_code == 404:
+        return {"ip": ip, "ports": [], "hostnames": [], "vulns": [], "tags": [],
+                "products": [], "source": "internetdb", "note": "sin datos"}
+    if r.status_code != 200:
+        warn(f"InternetDB HTTP {r.status_code} para {ip}")
+        return None
+    try:
+        d = r.json()
+        return {
+            "ip": ip,
+            "ports": sorted(d.get("ports", [])),
+            "hostnames": d.get("hostnames", []),
+            "products": d.get("cpes", []),
+            "vulns": sorted(d.get("vulns", []) or []),
+            "tags": d.get("tags", []),
+            "source": "internetdb",
+        }
+    except Exception as e:
+        err(f"InternetDB JSON inválido ({ip}): {e}")
+        return None
+
+
+def shodan_recon():
+    banner("MÓDULO  — Shodan — Servicios Expuestos por IP")
+
+    # Reunir IPs públicas: apex (DNS A/AAAA) primero, luego subdominios resueltos
+    ip_names = defaultdict(set)   # ip -> nombres asociados
+    ordered_ips = []
+
+    def _add(ip_str, name):
+        try:
+            ip = ipaddress.ip_address(ip_str.strip())
+        except ValueError:
+            return                                   # p.ej. un CNAME dentro de la respuesta
+        if not ip.is_global:
+            return
+        key = str(ip)
+        if key not in ip_names:
+            ordered_ips.append(key)
+        ip_names[key].add(name)
+
+    for rtype in ("A", "AAAA"):
+        for v in REPORT["dns_records"].get(rtype, []):
+            _add(v, CONFIG["target_domain"])
+    for s in REPORT["subdomains"]:
+        if s.get("alive_dns"):
+            for v in str(s.get("ip", "")).split(","):
+                _add(v, s["subdomain"])
+
+    if not ordered_ips:
+        warn("No hay IPs públicas que consultar (¿falló DNS/subdominios?)")
+        return {}
+
+    limit = CONFIG["shodan_max_ips"]
+    if len(ordered_ips) > limit:
+        warn(f"Consultando {limit} de {len(ordered_ips)} IPs (SHODAN_MAX_IPS en .env)")
+    ordered_ips = ordered_ips[:limit]
+
+    mode = "API (SHODAN_KEY)" if CONFIG["shodan_key"] else "InternetDB (sin key)"
+    info(f"{len(ordered_ips)} IPs a consultar — modo: {mode}")
+
+    results = {}
+    for ip in ordered_ips:
+        data = _shodan_lookup(ip)
+        if not data:
+            continue
+        data["names"] = sorted(ip_names[ip])
+        results[ip] = data
+        if data["ports"]:
+            ok(f"  {ip} ({', '.join(data['names'][:2])}): puertos {data['ports'][:12]}"
+               + (f" | {len(data['vulns'])} CVEs" if data["vulns"] else ""))
+        else:
+            info(f"  {ip}: sin datos en Shodan")
+
+    REPORT["shodan_results"] = results
+    if not results:
+        return results
+
+    # ── Hallazgos ────────────────────────────────────────────────────────
+    with_ports = {ip: d for ip, d in results.items() if d["ports"]}
+    add_finding(
+        f"Shodan: {len(with_ports)} de {len(results)} IPs con servicios indexados",
+        "Servicios visibles públicamente según Shodan. Si el dominio está detrás de un CDN/WAF "
+        "(Cloudflare, Akamai, etc.) estas IPs pueden ser del proveedor y no de la organización.",
+        "INFO",
+        f"Shodan ({mode})",
+        "\n".join(f"{ip}: {d['ports'][:15]}" for ip, d in list(with_ports.items())[:15]),
+    )
+
+    risky_lines = []
+    for ip, d in results.items():
+        bad = [f"{p}/{RISKY_PORTS[p]}" for p in d["ports"] if p in RISKY_PORTS]
+        if bad:
+            risky_lines.append(f"{ip} ({', '.join(d['names'][:2])}): {', '.join(bad)}")
+    if risky_lines:
+        warn(f"Puertos sensibles expuestos en {len(risky_lines)} IPs")
+        add_finding(
+            f"Puertos sensibles expuestos a Internet en {len(risky_lines)} IPs",
+            "Bases de datos, administración remota o servicios de archivos accesibles desde "
+            "Internet. Restringir por firewall/VPN o confirmar que son intencionales.",
+            "HIGH",
+            f"Shodan ({mode})",
+            "\n".join(risky_lines[:20]),
+        )
+
+    vuln_lines = [f"{ip}: {', '.join(d['vulns'][:8])}" + (" …" if len(d["vulns"]) > 8 else "")
+                  for ip, d in results.items() if d["vulns"]]
+    if vuln_lines:
+        total = sum(len(d["vulns"]) for d in results.values())
+        warn(f"{total} CVEs asociados por Shodan")
+        add_finding(
+            f"Shodan asocia {total} CVEs a {len(vuln_lines)} IPs",
+            "Shodan infiere las vulnerabilidades por versión del banner, sin explotarlas; "
+            "puede haber falsos positivos (parches portados, banners desactualizados). "
+            "Validar versión real y priorizar por CVSS/explotabilidad.",
+            "HIGH",
+            f"Shodan ({mode})",
+            "\n".join(vuln_lines[:15]),
+        )
+
+    flagged = [f"{ip}: {', '.join(t for t in d['tags'] if t in ('compromised', 'malware', 'c2'))}"
+               for ip, d in results.items()
+               if any(t in ("compromised", "malware", "c2") for t in d["tags"])]
+    if flagged:
+        add_finding(
+            f"Shodan etiqueta {len(flagged)} IPs como comprometidas/maliciosas",
+            "Posible compromiso del host o IP con mala reputación. Investigar de inmediato.",
+            "CRITICAL",
+            f"Shodan ({mode})",
+            "\n".join(flagged[:10]),
+        )
+
+    return results
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1156,6 +1354,9 @@ def ai_correlation():
         "emails_found": len(REPORT["emails"]),
         "exposed_buckets": len([b for b in REPORT["exposed_buckets"] if b.get("status") == "PUBLIC"]),
         "github_findings": len(REPORT["github_findings"]),
+        "shodan": {ip: {"ports": d.get("ports"), "vulns": d.get("vulns", [])[:10],
+                        "tags": d.get("tags")}
+                   for ip, d in list(REPORT["shodan_results"].items())[:15]},
         "shadow_it_items": len(REPORT["shadow_it"]),
         "findings": REPORT["findings"][:10],
         "entities": dict(REPORT["entities"]),
@@ -1237,7 +1438,7 @@ def generate_report():
 |-------|-------|
 | Fecha | {now.strftime('%Y-%m-%d %H:%M UTC')} |
 | Metodología | Reconocimiento pasivo + semi-activo |
-| Herramientas | Google DNS-over-HTTPS, crt.sh, AlienVault OTX, Wayback Machine, Hunter.io, GitHub, VirusTotal, Gemini ({CONFIG['gemini_model']}) |
+| Herramientas | Google DNS-over-HTTPS, crt.sh, AlienVault OTX, Shodan, Wayback Machine, Hunter.io, GitHub, VirusTotal, Gemini ({CONFIG['gemini_model']}) |
 | Clasificación | CONFIDENCIAL — Uso interno |
 
 ---
@@ -1256,6 +1457,7 @@ def generate_report():
 | Emails corporativos expuestos | {len(REPORT['emails'])} |
 | Recursos cloud identificados | {len(REPORT['exposed_buckets'])} |
 | Findings en GitHub | {len(REPORT['github_findings'])} |
+| IPs analizadas en Shodan | {len(REPORT['shodan_results'])} |
 | Elementos Shadow IT | {len(REPORT['shadow_it'])} |
 | **Hallazgos CRÍTICOS** | **{risk_counts.get('CRITICAL', 0)}** |
 | Hallazgos ALTOS | {risk_counts.get('HIGH', 0)} |
@@ -1305,6 +1507,18 @@ def generate_report():
             md += f"\n_Mostrando 50 de {len(REPORT['subdomains'])}; ver JSON para el listado completo._\n"
     else:
         md += "_No se encontraron subdominios resolvibles._\n"
+
+    md += "\n## Exposición en Internet (Shodan)\n\n"
+    if REPORT["shodan_results"]:
+        md += "| IP | Nombres | Puertos | CVEs | Fuente |\n|----|---------|---------|------|--------|\n"
+        for ip, d in list(REPORT["shodan_results"].items())[:40]:
+            cves = d.get("vulns", [])
+            cve_txt = ", ".join(cves[:3]) + (f" (+{len(cves) - 3})" if len(cves) > 3 else "")
+            md += (f"| `{ip}` | {', '.join(d.get('names', [])[:2])} | "
+                   f"{', '.join(map(str, d.get('ports', [])[:12])) or '—'} | "
+                   f"{cve_txt or '—'} | {d.get('source', '')} |\n")
+    else:
+        md += "_Sin datos de Shodan en este scan._\n"
 
     md += "\n## Registros DNS\n\n"
     for rtype, values in REPORT["dns_records"].items():
@@ -1360,10 +1574,10 @@ Este reporte fue generado mediante reconocimiento **exclusivamente pasivo y semi
 No se realizó ningún ataque, exploit ni acceso no autorizado.
 Todas las fuentes consultadas son públicas y legalmente accesibles.
 
-**Herramientas:** Google DNS-over-HTTPS · crt.sh · AlienVault OTX · Wayback Machine · Hunter.io ·
+**Herramientas:** Google DNS-over-HTTPS · crt.sh · AlienVault OTX · Shodan · Wayback Machine · Hunter.io ·
 GitHub Search · VirusTotal · Google Gemini API
 
-*Reporte generado automáticamente por OSINT-Pipeline v1.2 (Gemini)*
+*Reporte generado automáticamente por OSINT-Pipeline v1.3 (Gemini)*
 """
 
     report_path.write_text(md, encoding="utf-8")
@@ -1399,6 +1613,7 @@ def main():
     steps = [
         ("DNS", dns_recon),
         ("Subdominios", subdomain_recon),
+        ("Shodan", shodan_recon),
         ("Emails", harvest_emails),
         ("Wayback", wayback_recon),
         ("Cloud Storage", check_cloud_storage),
